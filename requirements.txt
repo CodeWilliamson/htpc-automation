@@ -1,0 +1,7 @@
+fastapi
+uvicorn
+playwright
+pywin32
+opencv-python
+pillow
+pyautogui
