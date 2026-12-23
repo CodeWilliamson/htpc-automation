@@ -11,6 +11,42 @@ Fill this in on the HTPC after running the probes in `docs/spikes/README.md`.
 - First activation spike run was invalid because `--title kodi` matched the Command Prompt window (its title contained `--title kodi`); Kodi was not running. Spikes now exclude helper/console windows and accept `--app kodi|netflix|sportsnet|rogers|edge`.
 - `explorer.exe` launch return code was 1, but the Netflix window did open; window detection is authoritative.
 
+## Findings from logs copied after the guided-runner run
+
+### Valid activation spike results
+
+| App | Scenario | Passed | Method used | rect changed |
+|---|---|---:|---|---:|
+| Kodi (`kodi.exe`, title `Kodi`, class `Kodi`) | foreground | 5/5 | already_foreground | 0 |
+| Kodi | minimized | 5/5 | already_foreground (after SW_RESTORE) | 0 |
+| Kodi | behind | 5/5 | setforeground | 0 |
+| Netflix (`msedge.exe`, title `Netflix`, class `Chrome_WidgetWin_1`) | foreground | 5/5 | already_foreground | 0 |
+| Netflix | minimized | 5/5 | already_foreground (after SW_RESTORE) | 0 |
+| Netflix | behind | 5/5 | setforeground | 0 |
+
+- `SetForegroundWindow` worked directly for both Kodi and Netflix from behind.
+- `SW_RESTORE` + foreground recognition worked for minimized windows without rect changes.
+- App window rects:
+  - Kodi: `[0, 0, 1920, 1080]`
+  - Netflix Edge window: `[-11, -11, 1931, 1091]`
+
+### Production failures observed in `logs/htpc.log`
+
+1. **PyScreeze raises `ImageNotFoundException` on the first failed taskbar match**, and `_click_taskbar_icon` re-raises it; it never retries until timeout.
+   - Calls from a terminal failed after ~1s with `highest confidence = 0.210/0.437/0.591/0.336`.
+   - A call from the phone happened to see the icon on the first check and succeeded.
+2. **`_launch_kodi` window title matching is too loose.** Searching for `"kodi"` matched:
+   - the Command Prompt running `curl ... /kodi` (`hwnd=0x8406d8`, `cmd.exe`)
+   - a Chrome window whose title contained the repo description mentioning Kodi (`hwnd=0x1006ae`, `chrome.exe`)
+   - Actual Kodi window was `title='Kodi'`, `exe=kodi.exe`, `class='Kodi'`.
+3. **Edge CDP is not listening at all.** Sportsnet and Rogers launch and come foreground, but Playwright immediately fails:
+   - `ECONNREFUSED ::1:9222` / `127.0.0.1:9222`
+   - This matches the Edge default-profile / no `--user-data-dir` issue in Stage 3.
+4. **Observed Edge window identifiers:**
+   - Sportsnet: `title='Sportsnet'`, `exe=msedge.exe`, `class='Chrome_WidgetWin_1'`
+   - Rogers: `title='Rogers Xfinity Stream'`, `exe=msedge.exe`, `class='Chrome_WidgetWin_1'`
+5. **`explorer.exe` return code 1 is not a failure** for Netflix launching; the window opened and came foreground.
+
 ## Environment
 
 | Item | Value |

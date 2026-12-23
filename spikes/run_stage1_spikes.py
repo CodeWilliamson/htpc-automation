@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -124,6 +125,15 @@ def launch_app(app: str, timeout: float = 25.0) -> bool:
             with urllib.request.urlopen(request, timeout=90) as response:
                 body = response.read().decode("utf-8", errors="replace")
                 print(f"Server response status={response.status}: {body[:500]}")
+        except urllib.error.HTTPError as exc:
+            try:
+                body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                body = ""
+            print(
+                f"Server endpoint returned HTTP {exc.code} (window may still have opened; "
+                f"checking for it): {body[:500]}"
+            )
         except Exception as exc:
             print(
                 f"Server launch call failed: {exc}\n"
@@ -256,6 +266,15 @@ def main() -> int:
         default="auto",
     )
     parser.add_argument("--settle", type=float, default=0.35)
+    parser.add_argument(
+        "--countdown",
+        type=float,
+        default=0.0,
+        help=(
+            "Seconds to wait after detecting targets before testing; use this to "
+            "Alt+Tab to the target app if you want it foreground when tests start"
+        ),
+    )
     parser.add_argument("--hwnd", type=lambda value: int(value, 0), help="Test a specific window handle")
     parser.add_argument(
         "--output-dir",
@@ -371,6 +390,13 @@ def main() -> int:
         write_markdown(md_path, report_no_target)
         print(f"\nSaved diagnostic report: {json_path}\nSaved summary: {md_path}")
         return 2
+
+    if args.countdown > 0:
+        print(
+            f"\nStarting activation tests in {args.countdown:.0f}s. "
+            "If you want the target app foreground, Alt+Tab to it now..."
+        )
+        time.sleep(args.countdown)
 
     scenarios = (
         ["foreground", "minimized", "behind"]

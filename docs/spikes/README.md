@@ -116,10 +116,26 @@ python spikes\run_stage1_spikes.py --launch netflix --iterations 5
 
 ### Sportsnet / Rogers
 
-Open the app using your normal controller/server endpoint, wait until it is visible, then run:
+You do **not** need the app to be foreground when the script starts—the runner activates it for the tests. The easiest flow is to let the runner trigger the same server endpoint you normally use, so you never have to switch back to the command prompt after focusing the app:
 
 ```bat
-python spikes\run_stage1_spikes.py --iterations 5
+python spikes\run_stage1_spikes.py --launch sportsnet --iterations 5
+python spikes\run_stage1_spikes.py --launch rogers --iterations 5
+```
+
+> The server may currently return HTTP 500 because Edge remote debugging isn't working yet (see Stage 0 logs), but the Edge window still opens. The runner detects the window and continues testing anyway.
+
+Alternative manual flow: open the app with your controller, then run the runner from the command prompt. It brings the app back to the foreground during setup:
+
+```bat
+python spikes\run_stage1_spikes.py --app sportsnet --iterations 5
+python spikes\run_stage1_spikes.py --app rogers --iterations 5
+```
+
+If you want the target app to be foreground at the exact moment tests begin, add `--countdown 5` and Alt+Tab to the app during the countdown:
+
+```bat
+python spikes\run_stage1_spikes.py --app sportsnet --countdown 5
 ```
 
 If the Edge window isn't recognized by title, the runner lists it under **Unclassified msedge.exe windows**. Test it with:
