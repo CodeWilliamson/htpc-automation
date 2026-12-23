@@ -9,7 +9,7 @@ import win32con
 import win32gui
 import win32process
 
-from app.diagnostics import list_windows
+from app.diagnostics import describe_window, list_windows
 
 HELPER_EXES = {
     "cmd.exe",
@@ -41,10 +41,38 @@ def enable_dpi_awareness() -> str:
             return f"failed: {exc}; fallback failed: {exc2}"
 
 
+SHELL_OVERLAY_EXES = {
+    "searchapp.exe",
+    "searchhost.exe",
+    "searchui.exe",
+    "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe",
+}
+SHELL_OVERLAY_TITLES = {
+    "search",
+    "start",
+    "windows search",
+}
+
+
 def is_helper_window(info: Dict[str, Any]) -> bool:
     exe = (info.get("exe") or "").lower()
     class_name = (info.get("class_name") or "").lower()
     return exe in HELPER_EXES or class_name == "consolewindowclass"
+
+
+def is_shell_overlay(info: Optional[Dict[str, Any]]) -> bool:
+    """Return True if the window is the Windows Start/Search overlay."""
+    if not info:
+        return False
+    exe = (info.get("exe") or "").lower()
+    title = (info.get("title") or "").strip().lower()
+    class_name = (info.get("class_name") or "").lower()
+    if exe in SHELL_OVERLAY_EXES:
+        return True
+    if class_name == "windows.ui.core.corewindow" and title in SHELL_OVERLAY_TITLES:
+        return True
+    return title in SHELL_OVERLAY_TITLES and exe in ("searchapp.exe", "searchhost.exe")
 
 
 def is_kodi_window(info: Dict[str, Any]) -> bool:
@@ -163,6 +191,10 @@ def _attempt_method(hwnd: int, method: str) -> None:
         win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0, flags)
         win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
         try:
+            win32gui.BringWindowToTop(hwnd)
+        except Exception:
+            pass
+        try:
             win32gui.SetForegroundWindow(hwnd)
         except Exception:
             pass
@@ -231,6 +263,81 @@ def activate_window(
     return result
 
 
+def _send_key(vk: int) -> None:
+    win32api.keybd_event(vk, 0, 0, 0)
+    time.sleep(0.04)
+    win32api.keybd_event(vk, 0, win32con.KEYEVENTF_KEYUP, 0)
+
+
+def dismiss_shell_overlay() -> Dict[str, Any]:
+    """Dismiss Windows Start/Search if it is foreground so target activation can work.
+
+    The Start/Search overlay holds Windows foreground-lock rights and causes
+    SetForegroundWindow to fail for background automation processes.
+    """
+    result: Dict[str, Any] = {"attempted": False, "success": True, "actions": []}
+    fg = win32gui.GetForegroundWindow()
+    if not fg:
+        return result
+    try:
+        info = describe_window(fg)
+    except Exception:
+        return result
+    if not is_shell_overlay(info):
+        return result
+
+    result["attempted"] = True
+    result["initial"] = {
+        "hwnd": info.get("hwnd_hex"),
+        "title": info.get("title"),
+        "exe": info.get("exe"),
+    }
+    for action, vk in (("escape", win32con.VK_ESCAPE), ("win", win32con.VK_LWIN)):
+        try:
+            _send_key(vk)
+            result["actions"].append(action)
+        except Exception as exc:
+            result["actions"].append(f"{action}:error:{exc}")
+        time.sleep(0.35)
+        fg = win32gui.GetForegroundWindow()
+        try:
+            info = describe_window(fg) if fg else None
+        except Exception:
+            info = None
+        if not is_shell_overlay(info):
+            result["success"] = True
+            result["after"] = {
+                "hwnd": (info or {}).get("hwnd_hex"),
+                "title": (info or {}).get("title"),
+                "exe": (info or {}).get("exe"),
+            }
+            return result
+
+    # Last resort: ask the overlay window to close. The shell recreates it.
+    try:
+        fg = win32gui.GetForegroundWindow()
+        info = describe_window(fg) if fg else None
+        if fg and is_shell_overlay(info):
+            win32gui.PostMessage(fg, win32con.WM_CLOSE, 0, 0)
+            result["actions"].append("wm_close")
+            time.sleep(0.35)
+    except Exception as exc:
+        result["actions"].append(f"wm_close:error:{exc}")
+
+    fg = win32gui.GetForegroundWindow()
+    try:
+        info = describe_window(fg) if fg else None
+    except Exception:
+        info = None
+    result["success"] = not is_shell_overlay(info)
+    result["after"] = {
+        "hwnd": (info or {}).get("hwnd_hex"),
+        "title": (info or {}).get("title"),
+        "exe": (info or {}).get("exe"),
+    }
+    return result
+
+
 def ensure_foreground(
     hwnd: int,
     timeout: float = 4.0,
@@ -262,6 +369,14 @@ def ensure_foreground(
         if not win32gui.IsWindow(hwnd):
             result["attempts"].append(f"round{round_number}:window_gone")
             break
+
+        overlay = dismiss_shell_overlay()
+        if overlay.get("attempted"):
+            result["attempts"].append(
+                f"round{round_number}:overlay_dismiss:success={overlay.get('success')}:"
+                f"actions={overlay.get('actions')}:initial={overlay.get('initial')}:"
+                f"after={overlay.get('after')}"
+            )
 
         if win32gui.GetForegroundWindow() == hwnd:
             stable_start = time.monotonic()
@@ -311,4 +426,16 @@ def ensure_foreground(
         time.sleep(0.1)
 
     result["success"] = False
+    try:
+        fg = win32gui.GetForegroundWindow()
+        if fg:
+            fg_info = describe_window(fg)
+            result["final_foreground"] = {
+                "hwnd": fg_info.get("hwnd_hex"),
+                "title": fg_info.get("title"),
+                "exe": fg_info.get("exe"),
+                "class_name": fg_info.get("class_name"),
+            }
+    except Exception:
+        pass
     return result
