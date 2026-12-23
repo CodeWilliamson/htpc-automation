@@ -257,6 +257,19 @@ Other Edge options:
 Stage 3 logs include `edge.launch`, `edge.cdp_ready`, `playwright.connect.attempt`,
 `page.select`, `page.load_state`, `page.bring_to_front`, and `page.foreground_mismatch`.
 
+### Diagnostic volume controls
+
+By default the app now captures screenshots only on failures and logs at INFO level.
+
+Environment variables:
+- `HTPC_CAPTURE_SCREENSHOTS=failures` (default): save screenshot/JSON only on failure
+- `HTPC_CAPTURE_SCREENSHOTS=all`: save on every activation/page-select as well
+- `HTPC_CAPTURE_SCREENSHOTS=off`: disable automatic screenshots
+- `HTPC_LOG_LEVEL=INFO` (default): use `DEBUG` for verbose step-by-step diagnostics, `WARNING` for quieter logs
+- `GET /debug/screenshot` still captures on demand regardless of screenshot mode
+
+Screenshots on failure are saved to `logs\screenshots\`. Rotating logs are in `logs\htpc.log` (5 MB x 3 files).
+
 ### Stage 0 logging (if needed)
 
 ```bat

@@ -18,9 +18,14 @@ def get_log_dir() -> Path:
     return log_dir
 
 
-def configure_logging(level: int = logging.INFO) -> logging.Logger:
+def configure_logging(level: int | None = None) -> logging.Logger:
     """Configure the application logger once and return it."""
     logger = logging.getLogger("htpc")
+    if level is None:
+        configured = os.environ.get("HTPC_LOG_LEVEL", "INFO").strip().upper()
+        level = getattr(logging, configured, logging.INFO)
+        if not isinstance(level, int):
+            level = logging.INFO
     logger.setLevel(level)
 
     if logger.handlers:

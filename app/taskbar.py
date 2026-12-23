@@ -212,7 +212,7 @@ def find_and_click_taskbar_icon(
                 best_seen = score
         best = result.get("best")
         if best is not None:
-            logger.info(
+            logger.debug(
                 "taskbar.match.found icon=%s mse=%.2f x=%.1f y=%.1f attempts=%s",
                 best["icon"],
                 best["mse"],

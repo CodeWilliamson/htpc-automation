@@ -60,7 +60,7 @@ ROGERS_TASKBAR_ICONS = [ROGERS_ICON, EDGE_GENERIC_ICON]
 async def _log_requests(request, call_next):
     start = time.monotonic()
     client = request.client.host if request.client else "-"
-    logger.info(
+    logger.debug(
         "request.start method=%s path=%s client=%s",
         request.method,
         request.url.path,
@@ -92,7 +92,7 @@ def _log_foreground(stage: str) -> None:
     try:
         info = get_foreground_window_info()
         if info:
-            logger.info(
+            logger.debug(
                 "foreground stage=%s hwnd=%s title=%r class=%r exe=%s pid=%s minimized=%s",
                 stage,
                 info.get("hwnd_hex"),
@@ -103,13 +103,38 @@ def _log_foreground(stage: str) -> None:
                 info.get("minimized"),
             )
         else:
-            logger.info("foreground stage=%s none", stage)
+            logger.debug("foreground stage=%s none", stage)
     except Exception as exc:
-        logger.info("foreground stage=%s unavailable error=%s", stage, exc)
+        logger.debug("foreground stage=%s unavailable error=%s", stage, exc)
 
 
-def _capture_screen(stage: str, label: str, extra=None):
-    """Capture a desktop screenshot + metadata for visual verification."""
+def _capture_screen(stage: str, label: str, extra=None, force: bool = False):
+    """Capture a desktop screenshot + metadata for visual verification.
+
+    Default behavior captures failures only:
+      HTPC_CAPTURE_SCREENSHOTS=failures (default) | all | off
+    Manual/debug calls can pass force=True to always capture.
+    """
+    mode = os.environ.get("HTPC_CAPTURE_SCREENSHOTS", "failures").strip().lower()
+    is_failure = any(
+        token in label.lower() for token in ("failed", "error", "not_found")
+    )
+    if not force:
+        if mode in ("off", "none", "0", "false", "no"):
+            logger.debug(
+                "screenshot.skipped stage=%s label=%s reason=mode_off",
+                stage,
+                label,
+            )
+            return {"skipped": True, "reason": "mode_off"}
+        if mode not in ("all", "always", "1", "true", "yes") and not is_failure:
+            logger.debug(
+                "screenshot.skipped stage=%s label=%s reason=non_failure",
+                stage,
+                label,
+            )
+            return {"skipped": True, "reason": "non_failure"}
+
     payload = dict(extra or {})
     try:
         payload.setdefault("foreground", get_foreground_window_info())
@@ -130,7 +155,7 @@ def _capture_screen(stage: str, label: str, extra=None):
 def _log_page_state(stage: str, page) -> None:
     """Log current Playwright page URL/title, best effort."""
     if page is None:
-        logger.info("page.state stage=%s page=none", stage)
+        logger.debug("page.state stage=%s page=none", stage)
         return
     try:
         url = page.url
@@ -140,7 +165,7 @@ def _log_page_state(stage: str, page) -> None:
         title = page.title()
     except Exception as exc:
         title = f"<unavailable: {exc}>"
-    logger.info("page.state stage=%s url=%s title=%r", stage, url, title)
+    logger.debug("page.state stage=%s url=%s title=%r", stage, url, title)
 
 
 @app.get("/")
@@ -176,19 +201,24 @@ def _taskbar_focus_fallback(stage, info, taskbar_icon, timeout=10.0):
             verification.get("rounds"),
             verification.get("attempts"),
         )
+    succeeded = (
+        bool(clicked and verification and verification.get("success"))
+        if hwnd
+        else bool(clicked)
+    )
     _log_foreground(f"{stage}.after_taskbar_fallback")
     _capture_screen(
         stage,
-        "after_taskbar_fallback",
+        "after_taskbar_fallback_success"
+        if succeeded
+        else "after_taskbar_fallback_failed",
         {
             "clicked": clicked,
             "target": info,
             "verification": verification,
         },
     )
-    if hwnd:
-        return bool(clicked and verification and verification.get("success"))
-    return clicked
+    return succeeded
 
 
 def _activate_or_fallback(stage, info, taskbar_icon=None, fallback_timeout=10.0):
@@ -362,7 +392,7 @@ def _click_taskbar_icon(icon_path, timeout: float = 10.0) -> bool:
         icons = [str(icon_path)]
     else:
         icons = [str(item) for item in icon_path]
-    logger.info(
+    logger.debug(
         "taskbar.find.start icons=%s timeout=%.1fs",
         icons,
         timeout,
@@ -503,11 +533,11 @@ def _connect_edge_page(p, stage, app_url, title_keyword, taskbar_icon=None):
         timeout=10.0,
     )
     logger.info(
-        "page.select stage=%s pages=%s selected_url=%s",
+        "page.select stage=%s selected_url=%s",
         stage,
-        pages_info,
         getattr(page, "url", None) if page is not None else None,
     )
+    logger.debug("page.select.pages stage=%s pages=%s", stage, pages_info)
     if page is None:
         _capture_screen(stage, "page_select_failed", {"pages": pages_info})
         raise RuntimeError(
@@ -516,7 +546,7 @@ def _connect_edge_page(p, stage, app_url, title_keyword, taskbar_icon=None):
 
     try:
         page.wait_for_load_state("domcontentloaded", timeout=15000)
-        logger.info("page.load_state stage=%s state=domcontentloaded ok", stage)
+        logger.debug("page.load_state stage=%s state=domcontentloaded ok", stage)
     except Exception as exc:
         logger.warning("page.load_state stage=%s error=%s", stage, exc)
 
@@ -536,11 +566,11 @@ def _connect_edge_page(p, stage, app_url, title_keyword, taskbar_icon=None):
         page_url = page.url
     except Exception:
         page_url = ""
-    logger.info("browser.title stage=%s title=%r url=%s", stage, title, page_url)
+    logger.debug("browser.title stage=%s title=%r url=%s", stage, title, page_url)
 
     try:
         page.bring_to_front()
-        logger.info("page.bring_to_front stage=%s ok", stage)
+        logger.debug("page.bring_to_front stage=%s ok", stage)
     except Exception as exc:
         logger.warning("page.bring_to_front stage=%s failed error=%s", stage, exc)
     _close_internal_edge_pages(context, page, stage)
@@ -621,7 +651,7 @@ def _sign_in(page):
 def _kill_processes_by_name(process_names):
     """Kill all processes matching any of the given names."""
     for name in process_names:
-        logger.info("process.kill.start name=%s", name)
+        logger.debug("process.kill.start name=%s", name)
         try:
             completed = subprocess.run(
                 ["taskkill", "/F", "/IM", name],
@@ -630,18 +660,26 @@ def _kill_processes_by_name(process_names):
                 capture_output=True,
                 text=True,
             )
-            logger.info(
+            logger.debug(
                 "process.kill.ok name=%s returncode=%s",
                 name,
                 completed.returncode,
             )
         except subprocess.CalledProcessError as e:
-            logger.warning(
-                "process.kill.failed name=%s returncode=%s stderr=%r",
-                name,
-                e.returncode,
-                (e.stderr or "").strip(),
-            )
+            stderr = (e.stderr or "").strip()
+            if e.returncode == 128 and "not found" in stderr.lower():
+                logger.debug(
+                    "process.kill.not_running name=%s returncode=%s",
+                    name,
+                    e.returncode,
+                )
+            else:
+                logger.warning(
+                    "process.kill.failed name=%s returncode=%s stderr=%r",
+                    name,
+                    e.returncode,
+                    stderr,
+                )
         except Exception as e:
             logger.exception("process.kill.error name=%s error=%s", name, e)
 
@@ -882,7 +920,9 @@ def debug_screenshot(label: str = "manual"):
     logger.info("endpoint.debug_screenshot.start label=%r", label)
     try:
         info = get_foreground_window_info()
-        artifacts = _capture_screen("debug", label, {"foreground": info})
+        artifacts = _capture_screen(
+            "debug", label, {"foreground": info}, force=True
+        )
         return {"foreground": info, **artifacts}
     except Exception as e:
         logger.exception("endpoint.debug_screenshot.failed error=%s", e)
