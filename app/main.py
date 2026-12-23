@@ -19,6 +19,7 @@ from app.edge import (
     wait_for_matching_page,
 )
 from app.logging_setup import configure_logging
+from app.taskbar import find_and_click_taskbar_icon
 from app.win_utils import (
     enable_dpi_awareness,
     ensure_foreground,
@@ -50,6 +51,9 @@ SPORTSNET_ICON = "app/icons/sportsnet_icon.png"
 ROGERS_APP_ID = "madbkaifpnflfdmifjkomecjmjcmphmk"
 ROGERS_APP_URL = "https://rogersxfinitystream.rogers.com/"
 ROGERS_ICON = "app/icons/rogers_icon.png"
+EDGE_GENERIC_ICON = "app/icons/edge_icon.png"
+SPORTSNET_TASKBAR_ICONS = [SPORTSNET_ICON, EDGE_GENERIC_ICON]
+ROGERS_TASKBAR_ICONS = [ROGERS_ICON, EDGE_GENERIC_ICON]
 
 
 @app.middleware("http")
@@ -151,13 +155,14 @@ def _close_all_windows():
     logger.info("app.close_all.done")
 
 def _taskbar_focus_fallback(stage, info, taskbar_icon, timeout=10.0):
-    """Click the app's taskbar icon via CV and verify the target comes forward.
+    """Click the app's taskbar icon via masked CV and verify the target comes forward.
 
     This is the reliable path when a shell overlay (tablet-mode Start/Search)
     holds the foreground, because clicking the taskbar icon dismisses it.
     """
-    logger.info("window.taskbar_fallback stage=%s icon=%s", stage, taskbar_icon)
-    clicked = _click_taskbar_icon(taskbar_icon, timeout=timeout)
+    icons = taskbar_icon if isinstance(taskbar_icon, (list, tuple)) else [taskbar_icon]
+    logger.info("window.taskbar_fallback stage=%s icons=%s", stage, icons)
+    clicked = _click_taskbar_icon(icons, timeout=timeout)
     logger.info("window.taskbar_fallback_result stage=%s clicked=%s", stage, clicked)
     hwnd = info.get("hwnd") if info else None
     verification = None
@@ -351,58 +356,36 @@ def _click_new_taskbar_button(before_img, timeout: float = 10.0) -> bool:
     logger.info("taskbar.new_button_timeout timeout=%s", timeout)
     return False
 
-def _click_taskbar_icon(icon_path: str, timeout: float = 10.0) -> bool:
-    """Look for the given icon on the taskbar and click it.
-    icon_path: file path to the icon image to search for.
-    Returns True if the icon was found and clicked."""
-    screen_w, screen_h = pyautogui.size()
-    taskbar_h = 80
-    deadline = time.monotonic() + timeout
+def _click_taskbar_icon(icon_path, timeout: float = 10.0) -> bool:
+    """Find one of the given taskbar icons via masked CV and click it."""
+    if isinstance(icon_path, (str, os.PathLike)):
+        icons = [str(icon_path)]
+    else:
+        icons = [str(item) for item in icon_path]
     logger.info(
-        "taskbar.find.start icon=%s screen=%sx%s region_h=%s timeout=%.1fs",
-        icon_path,
-        screen_w,
-        screen_h,
-        taskbar_h,
+        "taskbar.find.start icons=%s timeout=%.1fs",
+        icons,
         timeout,
     )
-    pyautogui.moveTo(max(1, screen_w // 2), max(1, screen_h - 1), 0.3)
-    time.sleep(0.25)  # allow auto-hidden taskbar to reveal
-    last_error = None
-    while time.monotonic() < deadline:
-        try:
-            location = pyautogui.locateOnScreen(
-                icon_path,
-                region=(0, max(0, screen_h - taskbar_h), screen_w, taskbar_h),
-                confidence=0.8,
-            )
-        except Exception as exc:
-            # Newer pyscreeze versions raise ImageNotFoundException when no match
-            # is found; treat it as "not visible yet" and keep polling.
-            location = None
-            last_error = exc
-        if location:
-            cx, cy = pyautogui.center(location)
-            logger.info(
-                "taskbar.find.found icon=%s x=%s y=%s location=%s",
-                icon_path,
-                cx,
-                cy,
-                location,
-            )
-            pyautogui.click(cx, cy)
-            try:
-                pyautogui.moveTo(max(1, screen_w // 2), max(1, screen_h // 2), 0.2)
-            except Exception:
-                pass
-            return True
-        time.sleep(0.1)
-
+    result = find_and_click_taskbar_icon(icons, timeout=timeout)
+    if result.get("clicked"):
+        logger.info(
+            "taskbar.find.found icon=%s mse=%.2f x=%.1f y=%.1f attempts=%s mask=%s",
+            result.get("icon"),
+            result.get("mse", -1.0),
+            result.get("x", -1.0),
+            result.get("y", -1.0),
+            result.get("attempts"),
+            result.get("mask_kind"),
+        )
+        return True
     logger.warning(
-        "taskbar.find.not_found icon=%s timeout=%.1fs last_error=%r",
-        icon_path,
+        "taskbar.find.not_found icons=%s timeout=%.1fs attempts=%s best_seen=%s error=%s",
+        icons,
         timeout,
-        last_error,
+        result.get("attempts"),
+        result.get("best_seen"),
+        result.get("error"),
     )
     return False
 
@@ -435,23 +418,15 @@ def _launch_edge_window(app_id: str, app_url: str, window_title_keyword: str, ta
         port,
     )
 
-    info = wait_for_window(
-        lambda candidate: is_edge_app_window(candidate, window_title_keyword),
-        timeout=20.0,
-    )
-    if info is None:
-        logger.warning(
-            "window.title_mismatch stage=edge expected_keyword=%s; trying any msedge window",
-            window_title_keyword,
-        )
-        info = wait_for_window(is_edge_app_window, timeout=2.0)
-        if info is not None:
+    info = wait_for_window(is_edge_app_window, timeout=20.0)
+    if info is not None and window_title_keyword:
+        if window_title_keyword.lower() not in (info.get("title") or "").lower():
             logger.warning(
-                "window.title_mismatch stage=edge actual_title=%r actual_hwnd=%s",
+                "window.title_mismatch stage=edge expected_keyword=%s actual_title=%r actual_hwnd=%s",
+                window_title_keyword,
                 info.get("title"),
                 info.get("hwnd_hex"),
             )
-
     found = _activate_or_fallback("edge", info, taskbar_icon=taskbar_icon)
 
     cdp = wait_for_cdp_ready(port=port, timeout=25.0, process=process)
@@ -476,6 +451,36 @@ def _launch_edge_window(app_id: str, app_url: str, window_title_keyword: str, ta
     return found
 
 
+def _close_internal_edge_pages(context, keep_page, stage):
+    """Close Edge first-run/sync/internal pages that can cover the target page."""
+    closed = []
+    try:
+        pages = list(context.pages)
+    except Exception:
+        return closed
+    for candidate in pages:
+        if candidate is keep_page:
+            continue
+        try:
+            url = candidate.url or ""
+        except Exception:
+            continue
+        if url.startswith(("edge://", "about:")):
+            try:
+                candidate.close()
+                closed.append(url)
+            except Exception as exc:
+                logger.warning(
+                    "page.close_internal_failed stage=%s url=%s error=%s",
+                    stage,
+                    url,
+                    exc,
+                )
+    if closed:
+        logger.info("page.internal_closed stage=%s urls=%s", stage, closed)
+    return closed
+
+
 def _connect_edge_page(p, stage, app_url, title_keyword, taskbar_icon=None):
     """Connect over CDP, select the matching app page, and verify foreground."""
     port = get_cdp_port()
@@ -486,6 +491,11 @@ def _connect_edge_page(p, stage, app_url, title_keyword, taskbar_icon=None):
     )
     browser = connect_over_cdp_with_retry(p, port=port, timeout=15.0)
     context = browser.contexts[0] if browser.contexts else browser.new_context()
+
+    # Dismiss any Edge sync/first-run dialog that is already open before we
+    # look for the app page.
+    _close_internal_edge_pages(context, None, stage)
+
     page, pages_info = wait_for_matching_page(
         context,
         app_url=app_url,
@@ -510,6 +520,13 @@ def _connect_edge_page(p, stage, app_url, title_keyword, taskbar_icon=None):
     except Exception as exc:
         logger.warning("page.load_state stage=%s error=%s", stage, exc)
 
+    # Edge may open onboarding/sync dialogs asynchronously slightly after the
+    # target page appears. Close them briefly before focusing the target.
+    for _ in range(4):
+        if not _close_internal_edge_pages(context, page, stage):
+            break
+        time.sleep(0.25)
+
     _log_page_state(f"{stage}.connected", page)
     try:
         title = page.title()
@@ -526,6 +543,7 @@ def _connect_edge_page(p, stage, app_url, title_keyword, taskbar_icon=None):
         logger.info("page.bring_to_front stage=%s ok", stage)
     except Exception as exc:
         logger.warning("page.bring_to_front stage=%s failed error=%s", stage, exc)
+    _close_internal_edge_pages(context, page, stage)
 
     info = wait_for_window(
         lambda candidate: is_edge_app_window(candidate, title_keyword),
@@ -659,7 +677,7 @@ def sportsnet_automation():
             app_id=SPORTSNET_APP_ID,
             app_url=SPORTSNET_APP_URL,
             window_title_keyword="sportsnet",
-            taskbar_icon=SPORTSNET_ICON)
+            taskbar_icon=SPORTSNET_TASKBAR_ICONS)
     except Exception as e:
         logger.exception("endpoint.sportsnet.launch_failed error=%s", e)
         return JSONResponse(status_code=500, content={"error": f"Failed to launch Edge: {e}"})
@@ -672,7 +690,7 @@ def sportsnet_automation():
                 "sportsnet",
                 SPORTSNET_APP_URL,
                 "sportsnet",
-                taskbar_icon=SPORTSNET_ICON,
+                taskbar_icon=SPORTSNET_TASKBAR_ICONS,
             )
             _sign_in(page)
             _log_page_state("sportsnet.after_sign_in", page)
@@ -713,7 +731,7 @@ def rogers_automation():
             app_id=ROGERS_APP_ID,
             app_url=ROGERS_APP_URL,
             window_title_keyword="rogers",
-            taskbar_icon=ROGERS_ICON)
+            taskbar_icon=ROGERS_TASKBAR_ICONS)
     except Exception as e:
         logger.exception("endpoint.rogers.launch_failed error=%s", e)
         return JSONResponse(status_code=500, content={"error": f"Failed to launch Edge: {e}"})
@@ -726,7 +744,7 @@ def rogers_automation():
                 "rogers",
                 ROGERS_APP_URL,
                 "rogers",
-                taskbar_icon=ROGERS_ICON,
+                taskbar_icon=ROGERS_TASKBAR_ICONS,
             )
     except Exception as e:
         logger.exception("endpoint.rogers.playwright_failed error=%s", e)
@@ -761,7 +779,7 @@ def sportsnet_team(team: str):
             app_id=SPORTSNET_APP_ID,
             app_url=SPORTSNET_APP_URL,
             window_title_keyword="sportsnet",
-            taskbar_icon=SPORTSNET_ICON)
+            taskbar_icon=SPORTSNET_TASKBAR_ICONS)
     except Exception as e:
         logger.exception("endpoint.sportsnet_team.launch_failed error=%s", e)
         return JSONResponse(status_code=500, content={"error": f"Failed to launch Edge: {e}"})
@@ -774,7 +792,7 @@ def sportsnet_team(team: str):
                 "sportsnet_team",
                 SPORTSNET_APP_URL,
                 "sportsnet",
-                taskbar_icon=SPORTSNET_ICON,
+                taskbar_icon=SPORTSNET_TASKBAR_ICONS,
             )
             _sign_in(page)
             _log_page_state("sportsnet_team.after_sign_in", page)
