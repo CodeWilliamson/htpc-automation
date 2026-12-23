@@ -16,3 +16,7 @@ env/
 
 # Windows
 Thumbs.db
+
+# Local logs / spike artifacts
+logs/
+
