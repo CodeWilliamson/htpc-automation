@@ -402,6 +402,13 @@ def ensure_foreground(
             result["attempts"].append(f"round{round_number}:{attempt}")
         if activation.get("success"):
             result["method_used"] = activation.get("method_used")
+        elif overlay.get("attempted") and not overlay.get("success"):
+            # Start/Search is still foreground and known to block activation;
+            # stop retrying Win32 methods so the caller can try taskbar fallback.
+            result["attempts"].append(
+                f"round{round_number}:overlay_still_blocking"
+            )
+            break
 
         # After the first failed round, try a minimize/restore cycle to break
         # Windows foreground-lock contention. This is last-resort only.

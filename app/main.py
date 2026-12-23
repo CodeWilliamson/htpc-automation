@@ -17,6 +17,7 @@ from app.win_utils import (
     is_edge_app_window,
     is_kodi_window,
     is_netflix_window,
+    is_shell_overlay,
     wait_for_window,
 )
 
@@ -31,7 +32,9 @@ pyautogui.FAILSAFE = False  # Disable the fail-safe feature to allow clicking co
 app = FastAPI()
 logger = configure_logging()
 logger.info("dpi.awareness status=%s", _DPI_AWARENESS_STATUS)
-TASKBAR_FALLBACK_ENABLED = os.environ.get("HTPC_ENABLE_TASKBAR_FALLBACK", "0") == "1"
+TASKBAR_FALLBACK_ENABLED = (
+    os.environ.get("HTPC_ENABLE_TASKBAR_FALLBACK", "1") != "0"
+)
 
 
 @app.middleware("http")
@@ -132,19 +135,52 @@ def _close_all_windows():
     _kill_processes_by_name(["msedge.exe", "kodi.exe"])
     logger.info("app.close_all.done")
 
+def _taskbar_focus_fallback(stage, info, taskbar_icon, timeout=10.0):
+    """Click the app's taskbar icon via CV and verify the target comes forward.
+
+    This is the reliable path when a shell overlay (tablet-mode Start/Search)
+    holds the foreground, because clicking the taskbar icon dismisses it.
+    """
+    logger.info("window.taskbar_fallback stage=%s icon=%s", stage, taskbar_icon)
+    clicked = _click_taskbar_icon(taskbar_icon, timeout=timeout)
+    logger.info("window.taskbar_fallback_result stage=%s clicked=%s", stage, clicked)
+    hwnd = info.get("hwnd") if info else None
+    verification = None
+    if clicked and hwnd:
+        verification = ensure_foreground(hwnd, timeout=2.5)
+        logger.info(
+            "window.taskbar_fallback_verify stage=%s success=%s method=%s rounds=%s attempts=%s",
+            stage,
+            verification.get("success"),
+            verification.get("method_used"),
+            verification.get("rounds"),
+            verification.get("attempts"),
+        )
+    _log_foreground(f"{stage}.after_taskbar_fallback")
+    _capture_screen(
+        stage,
+        "after_taskbar_fallback",
+        {
+            "clicked": clicked,
+            "target": info,
+            "verification": verification,
+        },
+    )
+    if hwnd:
+        return bool(clicked and verification and verification.get("success"))
+    return clicked
+
+
 def _activate_or_fallback(stage, info, taskbar_icon=None, fallback_timeout=10.0):
-    """Focus a found target window with Win32 APIs, with optional taskbar fallback."""
+    """Focus a found target window with Win32 APIs, with taskbar CV fallback."""
     if info is None:
         logger.warning("window.not_found stage=%s", stage)
         _log_foreground(f"{stage}.window_not_found")
         _capture_screen(stage, "window_not_found")
         if TASKBAR_FALLBACK_ENABLED and taskbar_icon:
-            logger.info("window.taskbar_fallback stage=%s icon=%s", stage, taskbar_icon)
-            clicked = _click_taskbar_icon(taskbar_icon, timeout=fallback_timeout)
-            logger.info("window.taskbar_fallback_result stage=%s clicked=%s", stage, clicked)
-            _log_foreground(f"{stage}.after_taskbar_fallback")
-            _capture_screen(stage, "after_taskbar_fallback", {"clicked": clicked})
-            return clicked
+            return _taskbar_focus_fallback(
+                stage, None, taskbar_icon, timeout=fallback_timeout
+            )
         return False
 
     hwnd = info.get("hwnd")
@@ -159,6 +195,30 @@ def _activate_or_fallback(stage, info, taskbar_icon=None, fallback_timeout=10.0)
         info.get("rect"),
         info.get("minimized"),
     )
+
+    overlay_blocking = False
+    try:
+        fg = get_foreground_window_info()
+    except Exception:
+        fg = None
+    if is_shell_overlay(fg):
+        overlay_blocking = True
+        logger.info(
+            "window.overlay_blocking stage=%s foreground_title=%r foreground_exe=%s",
+            stage,
+            (fg or {}).get("title"),
+            (fg or {}).get("exe"),
+        )
+        if TASKBAR_FALLBACK_ENABLED and taskbar_icon:
+            if _taskbar_focus_fallback(
+                stage, info, taskbar_icon, timeout=fallback_timeout
+            ):
+                return True
+            logger.warning(
+                "window.taskbar_fallback_failed_with_overlay stage=%s; trying Win32 activation anyway",
+                stage,
+            )
+
     activation = ensure_foreground(hwnd)
     logger.info(
         "window.activate stage=%s hwnd=%s success=%s method=%s rounds=%s attempts=%s",
@@ -178,13 +238,14 @@ def _activate_or_fallback(stage, info, taskbar_icon=None, fallback_timeout=10.0)
     if activation.get("success"):
         return True
 
-    if TASKBAR_FALLBACK_ENABLED and taskbar_icon:
-        logger.info("window.taskbar_fallback stage=%s icon=%s", stage, taskbar_icon)
-        clicked = _click_taskbar_icon(taskbar_icon, timeout=fallback_timeout)
-        logger.info("window.taskbar_fallback_result stage=%s clicked=%s", stage, clicked)
-        _log_foreground(f"{stage}.after_taskbar_fallback")
-        _capture_screen(stage, "after_taskbar_fallback", {"clicked": clicked})
-        return clicked
+    if (
+        TASKBAR_FALLBACK_ENABLED
+        and taskbar_icon
+        and not (overlay_blocking and TASKBAR_FALLBACK_ENABLED)
+    ):
+        return _taskbar_focus_fallback(
+            stage, info, taskbar_icon, timeout=fallback_timeout
+        )
 
     return False
 
@@ -290,7 +351,8 @@ def _click_taskbar_icon(icon_path: str, timeout: float = 10.0) -> bool:
         taskbar_h,
         timeout,
     )
-    pyautogui.moveTo(1, max(1, screen_h - 1), 0.3)
+    pyautogui.moveTo(max(1, screen_w // 2), max(1, screen_h - 1), 0.3)
+    time.sleep(0.25)  # allow auto-hidden taskbar to reveal
     last_error = None
     while time.monotonic() < deadline:
         try:
