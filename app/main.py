@@ -6,17 +6,32 @@ from fastapi.responses import JSONResponse
 import subprocess
 import sys
 import os
-import pyautogui
 import time
-import pyscreeze
 
-from app.artifacts import capture_failure_artifacts
+from app.artifacts import capture_desktop_artifact, capture_failure_artifacts
 from app.diagnostics import get_diagnostics, get_foreground_window_info
 from app.logging_setup import configure_logging
+from app.win_utils import (
+    enable_dpi_awareness,
+    ensure_foreground,
+    is_edge_app_window,
+    is_kodi_window,
+    is_netflix_window,
+    wait_for_window,
+)
+
+# Must happen before importing/using pyautogui so screen/mouse coordinates are
+# physical pixels at the HTPC's 150% display scaling.
+_DPI_AWARENESS_STATUS = enable_dpi_awareness()
+
+import pyautogui
+import pyscreeze
 
 pyautogui.FAILSAFE = False  # Disable the fail-safe feature to allow clicking corners
 app = FastAPI()
 logger = configure_logging()
+logger.info("dpi.awareness status=%s", _DPI_AWARENESS_STATUS)
+TASKBAR_FALLBACK_ENABLED = os.environ.get("HTPC_ENABLE_TASKBAR_FALLBACK", "0") == "1"
 
 
 @app.middleware("http")
@@ -71,6 +86,25 @@ def _log_foreground(stage: str) -> None:
         logger.info("foreground stage=%s unavailable error=%s", stage, exc)
 
 
+def _capture_screen(stage: str, label: str, extra=None):
+    """Capture a desktop screenshot + metadata for visual verification."""
+    payload = dict(extra or {})
+    try:
+        payload.setdefault("foreground", get_foreground_window_info())
+    except Exception as exc:
+        payload["foreground_error"] = str(exc)
+    artifacts = capture_desktop_artifact(stage, label, payload)
+    logger.info(
+        "screenshot.captured stage=%s label=%s png=%s json=%s error=%s",
+        stage,
+        label,
+        artifacts.get("screenshot"),
+        artifacts.get("json"),
+        artifacts.get("error"),
+    )
+    return artifacts
+
+
 def _log_page_state(stage: str, page) -> None:
     """Log current Playwright page URL/title, best effort."""
     if page is None:
@@ -98,8 +132,65 @@ def _close_all_windows():
     _kill_processes_by_name(["msedge.exe", "kodi.exe"])
     logger.info("app.close_all.done")
 
+def _activate_or_fallback(stage, info, taskbar_icon=None, fallback_timeout=10.0):
+    """Focus a found target window with Win32 APIs, with optional taskbar fallback."""
+    if info is None:
+        logger.warning("window.not_found stage=%s", stage)
+        _log_foreground(f"{stage}.window_not_found")
+        _capture_screen(stage, "window_not_found")
+        if TASKBAR_FALLBACK_ENABLED and taskbar_icon:
+            logger.info("window.taskbar_fallback stage=%s icon=%s", stage, taskbar_icon)
+            clicked = _click_taskbar_icon(taskbar_icon, timeout=fallback_timeout)
+            logger.info("window.taskbar_fallback_result stage=%s clicked=%s", stage, clicked)
+            _log_foreground(f"{stage}.after_taskbar_fallback")
+            _capture_screen(stage, "after_taskbar_fallback", {"clicked": clicked})
+            return clicked
+        return False
+
+    hwnd = info.get("hwnd")
+    logger.info(
+        "window.found stage=%s hwnd=%s title=%r class=%r exe=%s pid=%s rect=%s minimized=%s",
+        stage,
+        info.get("hwnd_hex"),
+        info.get("title"),
+        info.get("class_name"),
+        info.get("exe"),
+        info.get("pid"),
+        info.get("rect"),
+        info.get("minimized"),
+    )
+    activation = ensure_foreground(hwnd)
+    logger.info(
+        "window.activate stage=%s hwnd=%s success=%s method=%s rounds=%s attempts=%s",
+        stage,
+        info.get("hwnd_hex"),
+        activation.get("success"),
+        activation.get("method_used"),
+        activation.get("rounds"),
+        activation.get("attempts"),
+    )
+    _log_foreground(f"{stage}.after_activate")
+    _capture_screen(
+        stage,
+        "after_activate_success" if activation.get("success") else "after_activate_failed",
+        {"target": info, "activation": activation},
+    )
+    if activation.get("success"):
+        return True
+
+    if TASKBAR_FALLBACK_ENABLED and taskbar_icon:
+        logger.info("window.taskbar_fallback stage=%s icon=%s", stage, taskbar_icon)
+        clicked = _click_taskbar_icon(taskbar_icon, timeout=fallback_timeout)
+        logger.info("window.taskbar_fallback_result stage=%s clicked=%s", stage, clicked)
+        _log_foreground(f"{stage}.after_taskbar_fallback")
+        _capture_screen(stage, "after_taskbar_fallback", {"clicked": clicked})
+        return clicked
+
+    return False
+
+
 def _launch_netflix():
-    """Launch start app for Netflix and wait for its window to appear."""
+    """Launch Netflix and bring its window to the foreground."""
     app_id = "4DF9E0F8.Netflix_mcm4njqhnhss8!Netflix.App"
     logger.info("app.launch stage=netflix.start app_id=%s", app_id)
     _log_foreground("netflix.before_launch")
@@ -116,16 +207,21 @@ def _launch_netflix():
     except Exception:
         logger.exception("app.launch stage=netflix.explorer_failed")
         raise
-    found = _click_taskbar_icon('app/icons/netflix_icon.png', timeout=10.0)
+
+    info = wait_for_window(is_netflix_window, timeout=15.0)
+    found = _activate_or_fallback(
+        "netflix",
+        info,
+        taskbar_icon='app/icons/netflix_icon.png',
+    )
     logger.info("app.launch stage=netflix.done found=%s", found)
-    _log_foreground("netflix.after_launch")
     return found
 
 def _launch_kodi():
-    """Example of launching Kodi and waiting for its main window to appear."""
+    """Launch Kodi and bring its window to the foreground."""
     logger.info("app.launch stage=kodi.start")
     _log_foreground("kodi.before_launch")
-    # First, kill any existing msedge.exe to avoid confusion with taskbar icons
+    # First, kill any existing msedge.exe to free the screen for Kodi
     _kill_processes_by_name(["msedge.exe"])
     KODI_EXE = r"C:\Program Files\Kodi\kodi.exe"
     try:
@@ -134,36 +230,15 @@ def _launch_kodi():
     except Exception:
         logger.exception("app.launch stage=kodi.process_failed exe=%s", KODI_EXE)
         raise
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline:
-        def enum_callback(hwnd, results):
-            try:
-                if win32gui.IsWindowVisible(hwnd) and "kodi" in win32gui.GetWindowText(hwnd).lower():
-                    results.append(hwnd)
-            except Exception:
-                pass
-            return True
-        windows = []
-        win32gui.EnumWindows(enum_callback, windows)
-        if windows:
-            logger.info("app.launch stage=kodi.window_found hwnd=%s", windows[0])
-            # check to see if window is already in foreground
-            if windows[0] == win32gui.GetForegroundWindow():
-                logger.info("app.launch stage=kodi.already_foreground hwnd=%s", windows[0])
-                _log_foreground("kodi.already_foreground")
-                return True
-            
-            found = _click_taskbar_icon('app/icons/kodi_icon.png', timeout=10.0)
-            logger.info("app.launch stage=kodi.taskbar_click_done found=%s", found)
-            _log_foreground("kodi.after_launch")
-            return found
-            # can i debug what is seen in the taskbar region by saving a screenshot of it?
-            #taskbar_screenshot = pyautogui.screenshot(region=(0, pyautogui.size().height - 80, int(pyautogui.size().width / 2), 80))
-            #taskbar_screenshot.save("taskbar_debug.png")
-        time.sleep(0.5)
-    logger.warning("app.launch stage=kodi.window_not_found timeout=10s")
-    _log_foreground("kodi.after_timeout")
-    return False
+
+    info = wait_for_window(is_kodi_window, timeout=10.0)
+    found = _activate_or_fallback(
+        "kodi",
+        info,
+        taskbar_icon='app/icons/kodi_icon.png',
+    )
+    logger.info("app.launch stage=kodi.done found=%s", found)
+    return found
 
 def _click_new_taskbar_button(before_img, timeout: float = 10.0) -> bool:
     """Compare taskbar screenshots to find a newly appeared button and click it.
@@ -215,20 +290,21 @@ def _click_taskbar_icon(icon_path: str, timeout: float = 10.0) -> bool:
         taskbar_h,
         timeout,
     )
-    pyautogui.moveTo(0, screen_h, 0.5)
+    pyautogui.moveTo(1, max(1, screen_h - 1), 0.3)
+    last_error = None
     while time.monotonic() < deadline:
-        # move mouse to bottom left of screen to show hidden taskbar
-        # time.sleep(0.5)
-        # print(f"[_click_taskbar_icon] Searching for icon: {icon_path}")
-        # taskbar_screenshot = pyautogui.screenshot(region=(0, screen_h - taskbar_h, screen_w, taskbar_h))
-        # taskbar_screenshot.save("taskbar_debug.png")
         try:
-            location = pyautogui.locateOnScreen(icon_path, region=(0, screen_h - taskbar_h, screen_w, taskbar_h), confidence=0.8)
-        except Exception:
-            logger.exception("taskbar.find.error icon=%s", icon_path)
-            raise
+            location = pyautogui.locateOnScreen(
+                icon_path,
+                region=(0, max(0, screen_h - taskbar_h), screen_w, taskbar_h),
+                confidence=0.8,
+            )
+        except Exception as exc:
+            # Newer pyscreeze versions raise ImageNotFoundException when no match
+            # is found; treat it as "not visible yet" and keep polling.
+            location = None
+            last_error = exc
         if location:
-            # print(f"[_click_taskbar_icon] Icon found at location: {location}")
             cx, cy = pyautogui.center(location)
             logger.info(
                 "taskbar.find.found icon=%s x=%s y=%s location=%s",
@@ -238,16 +314,23 @@ def _click_taskbar_icon(icon_path: str, timeout: float = 10.0) -> bool:
                 location,
             )
             pyautogui.click(cx, cy)
-            # pyautogui.moveTo(pyautogui.size().width - 10, pyautogui.size().height - 10, 1)  # Move away to avoid hover effects
+            try:
+                pyautogui.moveTo(max(1, screen_w // 2), max(1, screen_h // 2), 0.2)
+            except Exception:
+                pass
             return True
         time.sleep(0.1)
 
-    logger.warning("taskbar.find.not_found icon=%s timeout=%.1fs", icon_path, timeout)
+    logger.warning(
+        "taskbar.find.not_found icon=%s timeout=%.1fs last_error=%r",
+        icon_path,
+        timeout,
+        last_error,
+    )
     return False
 
 def _launch_edge_window(app_id: str, app_url: str, window_title_keyword: str, taskbar_icon: str) -> bool:
-    """Kill any existing msedge, then find or launch an Edge app window.
-    Returns True if an existing window was found, False if a new one was launched."""
+    """Kill any existing msedge, launch the Edge app, and focus its window."""
     logger.info(
         "app.launch stage=edge.start app_id=%s url=%s title_keyword=%s taskbar_icon=%s",
         app_id,
@@ -260,12 +343,6 @@ def _launch_edge_window(app_id: str, app_url: str, window_title_keyword: str, ta
         _kill_processes_by_name(["msedge.exe", "kodi.exe"])
     except Exception as e:
         logger.exception("app.launch stage=edge.kill_failed error=%s", e)
-
-    #move mouse cursor to bottom left of screen to show hidden taskbar
-    # pyautogui.moveTo(0, pyautogui.size().height, 0.5)
-    # time.sleep(0.5)
-    # Snapshot the taskbar before launch so we can detect the new button by diff
-    #before_screenshot = pyautogui.screenshot()
 
     EDGE_EXE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
     edge_args = [
@@ -283,13 +360,26 @@ def _launch_edge_window(app_id: str, app_url: str, window_title_keyword: str, ta
         logger.exception("app.launch stage=edge.process_failed exe=%s", EDGE_EXE)
         raise
 
-    # Capture before screenshot was taken just before launching — diff to find new taskbar button
-    time.sleep(0.5)
-    clicked = _click_taskbar_icon(taskbar_icon, timeout=10.0)
-    logger.info("app.launch stage=edge.taskbar_click_done clicked=%s", clicked)
-    _log_foreground("edge.after_launch")
-    # _click_new_taskbar_button(before_screenshot, timeout=10.0)
-    return False
+    info = wait_for_window(
+        lambda candidate: is_edge_app_window(candidate, window_title_keyword),
+        timeout=15.0,
+    )
+    if info is None:
+        logger.warning(
+            "window.title_mismatch stage=edge expected_keyword=%s; trying any msedge window",
+            window_title_keyword,
+        )
+        info = wait_for_window(is_edge_app_window, timeout=2.0)
+        if info is not None:
+            logger.warning(
+                "window.title_mismatch stage=edge actual_title=%r actual_hwnd=%s",
+                info.get("title"),
+                info.get("hwnd_hex"),
+            )
+
+    found = _activate_or_fallback("edge", info, taskbar_icon=taskbar_icon)
+    logger.info("app.launch stage=edge.done found=%s", found)
+    return found
 
 
 def _sign_in(page):
@@ -601,6 +691,19 @@ def close_all():
         return JSONResponse(status_code=500, content={"error": f"Failed to close all windows: {e}"})
     logger.info("endpoint.close_all.done")
     return {"status": "success"}
+
+
+@app.get("/debug/screenshot")
+def debug_screenshot(label: str = "manual"):
+    """Capture the current desktop to logs/screenshots for visual verification."""
+    logger.info("endpoint.debug_screenshot.start label=%r", label)
+    try:
+        info = get_foreground_window_info()
+        artifacts = _capture_screen("debug", label, {"foreground": info})
+        return {"foreground": info, **artifacts}
+    except Exception as e:
+        logger.exception("endpoint.debug_screenshot.failed error=%s", e)
+        return JSONResponse(status_code=500, content={"error": f"Failed to capture screenshot: {e}"})
 
 
 @app.get("/debug/state")

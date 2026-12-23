@@ -237,6 +237,31 @@ curl http://127.0.0.1:8000/debug/state
 
 Logs: `logs\htpc.log`; Playwright failure artifacts: `logs\failures\`.
 
+### Screenshot verification (Stage 1 implementation)
+
+The production app now captures a desktop screenshot after every launch/focus attempt and on window-not-found failures:
+
+```text
+logs\screenshots\<timestamp>-<stage>-<label>-<id>.png
+logs\screenshots\<timestamp>-<stage>-<label>-<id>.json
+```
+
+Each JSON includes the target window info, activation attempts/result, and the foreground window at capture time. Log lines start with `screenshot.captured stage=... label=...`.
+
+Useful labels:
+- `after_activate_success` — window reported foreground
+- `after_activate_failed` — foreground verification failed after retries
+- `window_not_found` — expected app window never appeared
+- `after_taskbar_fallback` — legacy fallback path (disabled by default)
+
+Capture the current desktop on demand:
+
+```bat
+curl "http://127.0.0.1:8000/debug/screenshot?label=manual"
+```
+
+Returns the foreground window info plus saved screenshot/JSON paths. Inspect both the `.png` and the adjacent `.json` when checking whether the app is actually visible/fullscreen.
+
 ---
 
 ## What to Bring Back

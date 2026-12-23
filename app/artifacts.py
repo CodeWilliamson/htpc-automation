@@ -78,3 +78,57 @@ def capture_failure_artifacts(
         pass
 
     return {"json": str(json_path), "screenshot": saved_screenshot}
+
+
+def capture_desktop_artifact(
+    stage: str,
+    label: str,
+    extra: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Capture a full desktop screenshot + metadata JSON for visual verification."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    safe_stage = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in stage)
+    safe_label = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in label)
+    artifact_dir = get_log_dir() / "screenshots"
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    prefix = artifact_dir / (
+        f"{stamp}-{safe_stage}-{safe_label}-{uuid.uuid4().hex[:6]}"
+    )
+    png_path = prefix.with_suffix(".png")
+    json_path = prefix.with_suffix(".json")
+
+    payload: Dict[str, Any] = {
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "stage": stage,
+        "label": label,
+        "screenshot": None,
+    }
+    if extra:
+        payload["extra"] = dict(extra)
+
+    try:
+        import pyautogui
+
+        image = pyautogui.screenshot()
+        try:
+            payload["image_size"] = list(image.size)
+            image.save(str(png_path))
+            payload["screenshot"] = str(png_path)
+        finally:
+            try:
+                image.close()
+            except Exception:
+                pass
+    except Exception as exc:
+        payload["screenshot_error"] = str(exc)
+
+    try:
+        json_path.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    except Exception:
+        pass
+
+    return {
+        "json": str(json_path),
+        "screenshot": payload.get("screenshot"),
+        "error": payload.get("screenshot_error"),
+    }
