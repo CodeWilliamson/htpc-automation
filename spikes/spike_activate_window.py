@@ -30,6 +30,24 @@ def _print_candidates(candidates: List[Dict[str, Any]]) -> None:
         )
 
 
+def print_no_target_help() -> None:
+    print("No matching non-helper window found. Is the target app actually running?")
+    print("Launch it first using your normal controller / curl endpoint, then rerun.")
+    print("Example: curl -X POST http://127.0.0.1:8000/kodi")
+    print("Then:    python spikes\\spike_activate_window.py --app kodi --iterations 5")
+    testable = spike_utils.list_testable_windows()
+    if testable:
+        print("\nNon-helper windows currently open (use --hwnd if needed):")
+        for info in testable[:30]:
+            print(
+                f"  hwnd={info.get('hwnd_hex')} pid={info.get('pid')} "
+                f"exe={info.get('exe') or '?'} title={info.get('title')!r} "
+                f"minimized={info.get('minimized')}"
+            )
+    else:
+        print("\n(No non-helper windows with titles are currently visible.)")
+
+
 def _ensure_target_foreground(hwnd: int, settle: float) -> bool:
     result = spike_utils.activate_window(hwnd, method="auto")
     time.sleep(settle)
@@ -44,7 +62,12 @@ def _spawn_distractor() -> subprocess.Popen:
 def _find_distractor_hwnd(timeout: float = 3.0) -> Optional[int]:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        hwnd, _ = spike_utils.resolve_window(title="HTPC Activation Spike Distractor")
+        # The distractor runs under python.exe, which is normally excluded as a
+        # helper executable, so explicitly include helpers for this lookup.
+        hwnd, _ = spike_utils.resolve_window(
+            title="HTPC Activation Spike Distractor",
+            include_helpers=True,
+        )
         if hwnd:
             return hwnd
         time.sleep(0.1)
@@ -146,6 +169,11 @@ def main() -> int:
     parser.add_argument("--hwnd", type=lambda value: int(value, 0), help="Target top-level window handle")
     parser.add_argument("--title", help="Target window title substring (case-insensitive)")
     parser.add_argument("--exe", help="Target executable name substring (case-insensitive)")
+    parser.add_argument(
+        "--app",
+        choices=sorted(spike_utils.APP_PRESETS),
+        help="Preset target (recommended): kodi, netflix, sportsnet, rogers, edge",
+    )
     parser.add_argument("--iterations", type=int, default=5)
     parser.add_argument(
         "--scenario",
@@ -154,7 +182,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--method",
-        choices=["auto", "setforeground", "alt", "attach", "switch"],
+        choices=["auto", "setforeground", "alt", "attach", "topmost", "switch"],
         default="auto",
         help="Activation method to test (auto tries fallbacks in order)",
     )
@@ -164,18 +192,23 @@ def main() -> int:
 
     print("DPI awareness:", spike_utils.enable_dpi_awareness())
 
+    title = args.title
+    exe = args.exe
+    if args.app:
+        preset = spike_utils.APP_PRESETS[args.app]
+        title = preset.get("title")
+        exe = preset.get("exe")
+
     try:
         hwnd, candidates = spike_utils.resolve_window(
-            title=args.title, exe=args.exe, hwnd=args.hwnd
+            title=title, exe=exe, hwnd=args.hwnd
         )
     except Exception as exc:
         print(f"Could not resolve target window: {exc}")
         return 2
 
     if not hwnd:
-        print("No matching window found. Is the target app running?")
-        if args.title or args.exe:
-            print("Tip: run spike_window_inventory.py to see current windows.")
+        print_no_target_help()
         return 2
 
     _print_candidates(candidates)

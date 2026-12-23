@@ -93,29 +93,68 @@ Quick checks:
 
 ---
 
-## Stage 1 Spikes
+## Recommended flow: one command
 
-These scripts are standalone probes. They don't change production behavior. Use them to gather data before implementing Stage 1 in `app/main.py`.
+The easiest way to run the Stage 1 spikes is the guided runner. It:
+- runs the DPI comparison automatically
+- snapshots current windows/processes/CDP
+- detects Kodi / Netflix / Sportsnet / Rogers windows while ignoring terminals, Python, Explorer, and editors
+- tests foreground / minimized / behind activation scenarios
+- writes a Markdown summary and JSON report under `logs\spikes\`
 
-### S1.1 + S1.5 — Window inventory and focus behavior
+### Kodi
 
-Take a snapshot of current windows:
+```bat
+python spikes\run_stage1_spikes.py --launch kodi --iterations 5
+```
+
+### Netflix
+
+```bat
+python spikes\run_stage1_spikes.py --launch netflix --iterations 5
+```
+
+### Sportsnet / Rogers
+
+Open the app using your normal controller/server endpoint, wait until it is visible, then run:
+
+```bat
+python spikes\run_stage1_spikes.py --iterations 5
+```
+
+If the Edge window isn't recognized by title, the runner lists it under **Unclassified msedge.exe windows**. Test it with:
+
+```bat
+python spikes\run_stage1_spikes.py --app msedge-other --iterations 5
+```
+
+The runner prints the report paths at the end, e.g.:
+
+```text
+Saved full report: ...\logs\spikes\stage1-20261223-120000.json
+Saved summary: ...\logs\spikes\stage1-20261223-120000.md
+```
+
+Share the `.md` summary (and `.json` if handy). Repeat once per app so we get activation data for all of them.
+
+> Why `--app` instead of `--title kodi`: if you run `python spikes\spike_activate_window.py --title kodi` from a Command Prompt, the console window's own title contains the command line text `--title kodi` and can be mistaken for Kodi. The spike scripts now exclude console/helper windows and accept app presets. Make sure the target app is actually running before testing.
+
+---
+
+## Individual probes (optional)
+
+### S1.1 — Window inventory
 
 ```bat
 python spikes\spike_window_inventory.py
-```
-
-Watch changes while you launch apps from another terminal or manually:
-
-```bat
 python spikes\spike_window_inventory.py --watch 20 --interval 0.5
 ```
 
-In another terminal, trigger apps one at a time:
+While `--watch` is running, launch apps one at a time from another terminal/controller, e.g.:
 
 ```bat
-curl -X POST http://127.0.0.1:8000/netflix
 curl -X POST http://127.0.0.1:8000/kodi
+curl -X POST http://127.0.0.1:8000/netflix
 curl -X POST http://127.0.0.1:8000/sportsnet
 curl -X POST http://127.0.0.1:8000/rogers
 ```
@@ -128,112 +167,67 @@ python spikes\spike_window_inventory.py --exe msedge
 python spikes\spike_window_inventory.py --include-untitled --json
 ```
 
-For each app, record:
-- top-level window title/class
-- executable name and PID
-- whether the window is visible/minimized/foreground
-- window class/exe for UWP (Netflix)
-- whether multiple windows match the same title/exe filter
-
-This tells us what deterministic identifiers to use instead of taskbar image matching.
-
 ### S1.2 + S1.5 — Activation helper test
 
-Launch a target app first (e.g. Kodi), then inspect/activate it:
+App must be running first. Use app presets:
 
 ```bat
-python spikes\spike_activate_window.py --title kodi --iterations 10 --scenario all --method auto
+python spikes\spike_activate_window.py --app kodi --iterations 10 --scenario all --method auto
+python spikes\spike_activate_window.py --app netflix --iterations 10 --scenario all --method auto
+python spikes\spike_activate_window.py --app sportsnet --iterations 10 --scenario all --method auto
+python spikes\spike_activate_window.py --app rogers --iterations 10 --scenario all --method auto
 ```
 
-Other targets:
+If multiple windows match, use `--hwnd 0x...` from the printed candidate list.
+
+Compare methods explicitly:
 
 ```bat
-python spikes\spike_activate_window.py --title sportsnet --iterations 10 --scenario all --method auto
-python spikes\spike_activate_window.py --title rogers --iterations 10 --scenario all --method auto
-python spikes\spike_activate_window.py --title netflix --iterations 10 --scenario all --method auto
+python spikes\spike_activate_window.py --app kodi --iterations 5 --scenario behind --method setforeground
+python spikes\spike_activate_window.py --app kodi --iterations 5 --scenario behind --method alt
+python spikes\spike_activate_window.py --app kodi --iterations 5 --scenario behind --method attach
+python spikes\spike_activate_window.py --app kodi --iterations 5 --scenario behind --method topmost
+python spikes\spike_activate_window.py --app kodi --iterations 5 --scenario behind --method switch
 ```
 
-If more than one window matches, note the candidates printed by the script and use `--hwnd 0x...` to target a specific one.
-
-To compare methods:
-
-```bat
-python spikes\spike_activate_window.py --title kodi --iterations 5 --scenario behind --method setforeground
-python spikes\spike_activate_window.py --title kodi --iterations 5 --scenario behind --method alt
-python spikes\spike_activate_window.py --title kodi --iterations 5 --scenario behind --method attach
-python spikes\spike_activate_window.py --title kodi --iterations 5 --scenario behind --method switch
-```
-
-Scenarios tested:
+Scenarios:
 - `foreground`: target is already foreground; activation must not minimize/toggle it.
 - `minimized`: target is minimized; activation must restore and foreground it.
 - `behind`: a separate-process distractor window holds foreground; activation must bring target forward.
 
-Save detailed results:
-
-```bat
-python spikes\spike_activate_window.py --title kodi --iterations 10 --json-output docs\spikes\kodi-activation.json
-```
-
-Also record whether `rect_changed=True` occurs. For fullscreen apps, note if activation changes the window rect or drops fullscreen.
-
 ### S1.3 — DPI / scaling comparison
 
-Run all three DPI modes in child processes:
+The guided runner does this automatically. To run it alone:
 
 ```bat
 python spikes\spike_dpi.py --compare
-```
-
-Inspect a specific app window too:
-
-```bat
 python spikes\spike_dpi.py --compare --window-title kodi
-python spikes\spike_dpi.py --compare --window-title sportsnet
 ```
 
-Record:
-- `awareness.label` for current/aware/unaware modes
-- `pyautogui_size` vs `screenshot_size` vs `win32_primary` / `win32_virtual`
-- `dpi_for_system` and `window_dpi`
-- whether coordinates/sizes disagree in unaware mode
+### S1.4 — Netflix window/process inspection
 
-### S1.4 — Netflix UWP window/process inspection
-
-With the server stopped (or just don't trigger automation at the same time):
+The initial run showed Netflix is an Edge window (`msedge.exe`, title `Netflix`, class `Chrome_WidgetWin_1`), not a separate `Netflix.exe` process. To inspect again:
 
 ```bat
 python spikes\spike_netflix_window.py --launch
-```
-
-Then optionally test closing via `WM_CLOSE`:
-
-```bat
 python spikes\spike_netflix_window.py --launch --close-test
 ```
 
-Or inspect if already running:
+### Stage 0 logging (if needed)
 
 ```bat
-python spikes\spike_netflix_window.py --json
+curl http://127.0.0.1:8000/debug/state
 ```
 
-Record:
-- top-level window title/class/PID/exe
-- child window tree (classes, titles, PIDs, rects)
-- matching processes (`Netflix.exe`, `ApplicationFrameHost.exe`)
-- whether `WM_CLOSE` closes the UWP window/process cleanly or leaves a suspended process/window
+Logs: `logs\htpc.log`; Playwright failure artifacts: `logs\failures\`.
 
 ---
 
 ## What to Bring Back
 
-After running these, fill in `docs/spikes/stage-1-results.md` with:
-1. Baseline success/failure classification.
-2. Window identifiers per app (title/class/exe/PID patterns).
-3. Activation results by app and scenario/method, including rect/fullscreen changes.
-4. DPI comparison findings.
-5. Netflix UWP window/process/close findings.
-6. Any surprises or additional open questions.
-
-These results drive the Stage 1 implementation (Win32 window activation helpers) and Stage 2+ decisions.
+Run the guided runner once per app and share the generated `logs\spikes\stage1-*.md` summaries (or fill in `docs/spikes/stage-1-results.md`). The key questions are:
+1. Which window identifier (exe/title/class) finds each app reliably?
+2. Does activation work for foreground/minimized/behind, and which fallback method is needed?
+3. Does activation change a fullscreen app's rect or drop fullscreen?
+4. Any Edge window title that doesn't match `sportsnet`/`rogers` presets?
+5. Any lingering processes/leftover windows noticed while switching.

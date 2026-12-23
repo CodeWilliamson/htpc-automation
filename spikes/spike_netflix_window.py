@@ -16,6 +16,7 @@ import win32con
 import win32gui
 
 from app.diagnostics import get_foreground_window_info, get_process_list, list_windows
+import win32_spike_utils
 
 NETFLIX_APP_ID = "4DF9E0F8.Netflix_mcm4njqhnhss8!Netflix.App"
 
@@ -36,11 +37,12 @@ def find_netflix_windows() -> List[Dict[str, Any]]:
     )
     matches = []
     for info in all_windows:
+        if win32_spike_utils.is_helper_window(info):
+            continue
         title = (info.get("title") or "").lower()
         exe = (info.get("exe") or "").lower()
         if "netflix" in title or "netflix" in exe:
-            detailed = dict(info)
-            # Re-describe with children to inspect the UWP window tree.
+            # Re-describe with children to inspect the app window tree.
             from app.diagnostics import describe_window
 
             detailed = describe_window(info["hwnd"], include_children=True)
@@ -79,7 +81,11 @@ def main() -> int:
 
     if args.launch:
         rc = launch_netflix()
-        print(f"explorer launch returncode={rc}")
+        print(
+            f"explorer launch returncode={rc} "
+            "(explorer.exe often returns nonzero even when the app launch succeeds; "
+            "the window check below is authoritative)"
+        )
 
     deadline = time.monotonic() + args.timeout
     matches: List[Dict[str, Any]] = []
@@ -105,7 +111,7 @@ def main() -> int:
     # Give the app a moment to finish creating its child windows.
     time.sleep(1.0)
     matches = find_netflix_windows()
-    processes = get_process_list(["netflix.exe", "applicationframehost.exe"])
+    processes = get_process_list(["msedge.exe", "netflix.exe", "applicationframehost.exe"])
 
     payload: Dict[str, Any] = {
         "foreground": get_foreground_window_info(),
@@ -120,7 +126,7 @@ def main() -> int:
         print(" ", get_foreground_window_info())
         print("\nNetflix matching windows and children:")
         print_matches(matches)
-        print("\nNetflix/ApplicationFrameHost processes:")
+        print("\nRelevant processes (Edge / Netflix / ApplicationFrameHost):")
         for proc in processes:
             print(f"  pid={proc.get('pid')} image={proc.get('image')}")
 
@@ -131,7 +137,7 @@ def main() -> int:
         time.sleep(3.0)
         still_exists = bool(win32gui.IsWindow(target_hwnd))
         remaining_matches = find_netflix_windows()
-        remaining_processes = get_process_list(["netflix.exe", "applicationframehost.exe"])
+        remaining_processes = get_process_list(["msedge.exe", "netflix.exe", "applicationframehost.exe"])
         print(f"Window still exists after WM_CLOSE: {still_exists}")
         print(f"Netflix matches remaining: {len(remaining_matches)}")
         print("Remaining processes:")

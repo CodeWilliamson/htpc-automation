@@ -17,6 +17,45 @@ import win32process
 
 from app.diagnostics import describe_window, list_windows
 
+# Windows that should never be treated as a target app (consoles, the Python
+# process running the spike, editors, Explorer folder windows, etc.). This is
+# especially important when a title search matches a command line containing
+# words like "kodi" or "netflix".
+HELPER_EXES = {
+    "cmd.exe",
+    "conhost.exe",
+    "openconsole.exe",
+    "windowsterminal.exe",
+    "powershell.exe",
+    "powershell_ise.exe",
+    "pwsh.exe",
+    "python.exe",
+    "pythonw.exe",
+    "explorer.exe",
+    "code.exe",
+    "notepad.exe",
+    "sublime_text.exe",
+}
+
+# Preset matchers for the target HTPC apps.
+APP_PRESETS = {
+    "kodi": {"exe": "kodi.exe"},
+    "netflix": {"exe": "msedge.exe", "title": "netflix"},
+    "sportsnet": {"exe": "msedge.exe", "title": "sportsnet"},
+    "rogers": {"exe": "msedge.exe", "title": "rogers"},
+    "edge": {"exe": "msedge.exe"},
+}
+
+
+def is_helper_window(info: Dict[str, Any]) -> bool:
+    exe = (info.get("exe") or "").lower()
+    class_name = (info.get("class_name") or "").lower()
+    if exe in HELPER_EXES:
+        return True
+    if class_name == "consolewindowclass":
+        return True
+    return False
+
 
 def enable_dpi_awareness() -> str:
     """Best-effort per-monitor DPI awareness for GUI probes."""
@@ -35,8 +74,13 @@ def resolve_window(
     title: Optional[str] = None,
     exe: Optional[str] = None,
     hwnd: Optional[int] = None,
+    include_helpers: bool = False,
 ) -> Tuple[Optional[int], List[Dict[str, Any]]]:
     """Find a top-level window by hwnd/title/exe.
+
+    Helper windows (terminals, Python, editors, Explorer) are excluded by
+    default so a title search cannot accidentally match the spike's own
+    command prompt.
 
     Returns (chosen_hwnd, all_matching_window_infos).
     """
@@ -54,6 +98,8 @@ def resolve_window(
         title_filter=title,
         exe_filter=exe,
     )
+    if not include_helpers:
+        candidates = [info for info in candidates if not is_helper_window(info)]
     if not candidates:
         return None, []
 
@@ -62,6 +108,31 @@ def resolve_window(
         if info["hwnd"] == foreground:
             return foreground, candidates
     return candidates[0]["hwnd"], candidates
+
+
+def resolve_app_window(
+    app: str,
+    include_helpers: bool = False,
+) -> Tuple[Optional[int], List[Dict[str, Any]], Dict[str, str]]:
+    """Resolve a target window using an app preset name."""
+    preset = APP_PRESETS.get(app.lower())
+    if preset is None:
+        raise ValueError(f"Unknown app preset: {app}")
+    hwnd, candidates = resolve_window(
+        title=preset.get("title"),
+        exe=preset.get("exe"),
+        include_helpers=include_helpers,
+    )
+    return hwnd, candidates, preset
+
+
+def list_testable_windows() -> List[Dict[str, Any]]:
+    """Return visible non-helper windows with titles for user guidance."""
+    return [
+        info
+        for info in list_windows(include_untitled=False, include_invisible=False)
+        if not is_helper_window(info)
+    ]
 
 
 def _wait_for_foreground(hwnd: int, timeout: float) -> bool:
@@ -117,6 +188,20 @@ def _attempt_method(hwnd: int, method: str) -> None:
                     pass
         return
 
+    if method == "topmost":
+        flags = (
+            win32con.SWP_NOMOVE
+            | win32con.SWP_NOSIZE
+            | win32con.SWP_SHOWWINDOW
+        )
+        win32gui.SetWindowPos(hwnd, win32con.HWND_TOPMOST, 0, 0, 0, 0, flags)
+        win32gui.SetWindowPos(hwnd, win32con.HWND_NOTOPMOST, 0, 0, 0, 0, flags)
+        try:
+            win32gui.SetForegroundWindow(hwnd)
+        except Exception:
+            pass
+        return
+
     if method == "switch":
         switch = ctypes.windll.user32.SwitchToThisWindow
         switch.argtypes = [ctypes.c_void_p, ctypes.c_bool]
@@ -164,7 +249,7 @@ def activate_window(
     methods = (
         [method]
         if method != "auto"
-        else ["setforeground", "alt", "attach", "switch"]
+        else ["setforeground", "alt", "attach", "topmost", "switch"]
     )
     for candidate in methods:
         try:

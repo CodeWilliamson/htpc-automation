@@ -2,15 +2,24 @@
 
 Fill this in on the HTPC after running the probes in `docs/spikes/README.md`.
 
+## Initial findings from 2026-12-23 run
+
+- `spike_window_inventory.py` and `spike_dpi.py` worked.
+- Display is 1920x1080 at 150% scaling (`GetDpiForSystem` = 144).
+- **DPI mismatch confirmed:** in default/`unaware` mode, `pyautogui.size()` = `1280x720` while screenshots are `1920x1080`; in `aware` mode both are `1920x1080`. This likely breaks taskbar icon coordinate calculations unless production sets `SetProcessDpiAwareness(2)` before using pyautogui.
+- **Netflix is an Edge app on this machine:** launching the Netflix app ID produced a window with `exe=msedge.exe`, `title='Netflix'`, `class='Chrome_WidgetWin_1'`. No `Netflix.exe` process was observed. (ApplicationFrameHost in the inventory belonged to the News app.)
+- First activation spike run was invalid because `--title kodi` matched the Command Prompt window (its title contained `--title kodi`); Kodi was not running. Spikes now exclude helper/console windows and accept `--app kodi|netflix|sportsnet|rogers|edge`.
+- `explorer.exe` launch return code was 1, but the Netflix window did open; window detection is authoritative.
+
 ## Environment
 
 | Item | Value |
 |---|---|
-| Windows version | |
-| Display resolution / scaling | |
-| Tablet mode | |
-| Taskbar auto-hide | |
-| Monitors | |
+| Windows version | windows 11|
+| Display resolution / scaling | 1080p?|
+| Tablet mode | yes|
+| Taskbar auto-hide | no, only hides when app in focus|
+| Monitors | 1|
 | Edge version | |
 | Kodi version | |
 | Python / venv | |
@@ -23,12 +32,12 @@ Run each endpoint 10 times from `/close-all` (or record exact starting state per
 
 | Endpoint | Trials | Success | Failure stages / notes |
 |---|---:|---:|---|
-| `POST /netflix` | 10 | | |
-| `POST /kodi` | 10 | | |
-| `POST /sportsnet` | 10 | | |
-| `POST /sportsnet/{team}` | 10 | | |
-| `POST /rogers` | 10 | | |
-| `POST /close-all` | 10 | | |
+| `POST /netflix` | 10 | |worked |
+| `POST /kodi` | 10 | | sometimes did not focus|
+| `POST /sportsnet` | 10 | | worked|
+| `POST /sportsnet/{team}` | 10 | | worked|
+| `POST /rogers` | 10 | | worked|
+| `POST /close-all` | 10 | | worked|
 
 ### Baseline observations
 
