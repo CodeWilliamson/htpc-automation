@@ -20,3 +20,6 @@ Thumbs.db
 # Local logs / spike artifacts
 logs/
 
+# Dedicated Edge profile used for remote debugging
+edge-profile/
+

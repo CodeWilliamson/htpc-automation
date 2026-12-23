@@ -229,6 +229,34 @@ python spikes\spike_netflix_window.py --launch
 python spikes\spike_netflix_window.py --launch --close-test
 ```
 
+## Recommended flow: dedicated Edge profile (Stage 3)
+
+Edge now launches with a dedicated persistent profile for remote debugging and
+login persistence:
+
+```text
+<project>\edge-profile
+```
+
+Override with `HTPC_EDGE_USER_DATA_DIR` if desired. Because the profile is new,
+the first run starts signed out:
+
+- Sportsnet can sign in automatically using `ROGERS_USERNAME` / `ROGERS_PASSWORD`.
+- Rogers may require a one-time manual sign-in in the Edge app window. After
+  that, cookies should persist in the dedicated profile.
+
+Other Edge options:
+
+- `HTPC_EDGE_APP_MODE=url` (default) launches `--app=<url>` so it does not depend
+  on PWAs being installed in the new profile.
+- Set `HTPC_EDGE_APP_MODE=id` to use `--app-id=<id>` after installing the PWAs
+  into the dedicated profile.
+- `HTPC_CDP_PORT` defaults to `9222`.
+- `HTPC_EDGE_EXE` can override the Edge executable path.
+
+Stage 3 logs include `edge.launch`, `edge.cdp_ready`, `playwright.connect.attempt`,
+`page.select`, `page.load_state`, `page.bring_to_front`, and `page.foreground_mismatch`.
+
 ### Stage 0 logging (if needed)
 
 ```bat

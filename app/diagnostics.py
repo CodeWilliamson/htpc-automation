@@ -251,8 +251,10 @@ def get_foreground_window_info() -> Optional[Dict[str, Any]]:
 def get_cdp_status(port: Optional[int] = None) -> Dict[str, Any]:
     if port is None:
         try:
-            port = int(os.environ.get("HTPC_CDP_PORT", DEFAULT_CDP_PORT))
-        except ValueError:
+            from app.edge import get_cdp_port
+
+            port = get_cdp_port()
+        except Exception:
             port = DEFAULT_CDP_PORT
     url = f"http://127.0.0.1:{port}/json/version"
     result: Dict[str, Any] = {"url": url, "port": port, "ok": False}

@@ -10,6 +10,14 @@ import time
 
 from app.artifacts import capture_desktop_artifact, capture_failure_artifacts
 from app.diagnostics import get_diagnostics, get_foreground_window_info
+from app.edge import (
+    connect_over_cdp_with_retry,
+    get_cdp_endpoint,
+    get_cdp_port,
+    launch_edge_process,
+    wait_for_cdp_ready,
+    wait_for_matching_page,
+)
 from app.logging_setup import configure_logging
 from app.win_utils import (
     enable_dpi_awareness,
@@ -35,6 +43,13 @@ logger.info("dpi.awareness status=%s", _DPI_AWARENESS_STATUS)
 TASKBAR_FALLBACK_ENABLED = (
     os.environ.get("HTPC_ENABLE_TASKBAR_FALLBACK", "1") != "0"
 )
+
+SPORTSNET_APP_ID = "lmededjlgacbieknclhjdlppjnkjaokh"
+SPORTSNET_APP_URL = "https://watch.sportsnet.ca/?shell=1"
+SPORTSNET_ICON = "app/icons/sportsnet_icon.png"
+ROGERS_APP_ID = "madbkaifpnflfdmifjkomecjmjcmphmk"
+ROGERS_APP_URL = "https://rogersxfinitystream.rogers.com/"
+ROGERS_ICON = "app/icons/rogers_icon.png"
 
 
 @app.middleware("http")
@@ -392,7 +407,7 @@ def _click_taskbar_icon(icon_path: str, timeout: float = 10.0) -> bool:
     return False
 
 def _launch_edge_window(app_id: str, app_url: str, window_title_keyword: str, taskbar_icon: str) -> bool:
-    """Kill any existing msedge, launch the Edge app, and focus its window."""
+    """Kill existing msedge, launch the Edge app with CDP, and focus its window."""
     logger.info(
         "app.launch stage=edge.start app_id=%s url=%s title_keyword=%s taskbar_icon=%s",
         app_id,
@@ -406,25 +421,23 @@ def _launch_edge_window(app_id: str, app_url: str, window_title_keyword: str, ta
     except Exception as e:
         logger.exception("app.launch stage=edge.kill_failed error=%s", e)
 
-    EDGE_EXE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
-    edge_args = [
-        '--remote-debugging-port=9222',
-        '--start-maximized',
-        '--profile-directory=Default',
-        f'--app-id={app_id}',
-        f'--app-url={app_url}',
-        '--app-launch-source=4',
-    ]
     try:
-        process = subprocess.Popen([EDGE_EXE] + edge_args)
-        logger.info("app.launch stage=edge.process_started pid=%s", process.pid)
+        launch = launch_edge_process(app_id=app_id, app_url=app_url)
     except Exception:
-        logger.exception("app.launch stage=edge.process_failed exe=%s", EDGE_EXE)
+        logger.exception("app.launch stage=edge.process_failed")
         raise
+
+    process = launch["process"]
+    port = launch["port"]
+    logger.info(
+        "app.launch stage=edge.process_started pid=%s port=%s",
+        process.pid,
+        port,
+    )
 
     info = wait_for_window(
         lambda candidate: is_edge_app_window(candidate, window_title_keyword),
-        timeout=15.0,
+        timeout=20.0,
     )
     if info is None:
         logger.warning(
@@ -440,8 +453,113 @@ def _launch_edge_window(app_id: str, app_url: str, window_title_keyword: str, ta
             )
 
     found = _activate_or_fallback("edge", info, taskbar_icon=taskbar_icon)
+
+    cdp = wait_for_cdp_ready(port=port, timeout=25.0, process=process)
+    if cdp.get("ok"):
+        cdp_info = cdp.get("info") or {}
+        logger.info(
+            "edge.cdp_ready ok=True endpoint=%s elapsed=%.2fs browser=%r",
+            cdp.get("endpoint"),
+            cdp.get("elapsed", 0.0),
+            cdp_info.get("Browser"),
+        )
+    else:
+        logger.error(
+            "edge.cdp_ready ok=False endpoint=%s elapsed=%s error=%s",
+            cdp.get("endpoint"),
+            cdp.get("elapsed"),
+            cdp.get("error"),
+        )
+        raise RuntimeError(f"Edge CDP not ready: {cdp.get('error')}")
+
     logger.info("app.launch stage=edge.done found=%s", found)
     return found
+
+
+def _connect_edge_page(p, stage, app_url, title_keyword, taskbar_icon=None):
+    """Connect over CDP, select the matching app page, and verify foreground."""
+    port = get_cdp_port()
+    logger.info(
+        "playwright.connect stage=%s endpoint=%s",
+        stage,
+        get_cdp_endpoint(port),
+    )
+    browser = connect_over_cdp_with_retry(p, port=port, timeout=15.0)
+    context = browser.contexts[0] if browser.contexts else browser.new_context()
+    page, pages_info = wait_for_matching_page(
+        context,
+        app_url=app_url,
+        title_keyword=title_keyword,
+        timeout=10.0,
+    )
+    logger.info(
+        "page.select stage=%s pages=%s selected_url=%s",
+        stage,
+        pages_info,
+        getattr(page, "url", None) if page is not None else None,
+    )
+    if page is None:
+        _capture_screen(stage, "page_select_failed", {"pages": pages_info})
+        raise RuntimeError(
+            f"No matching Edge page found for {stage}; pages={pages_info}"
+        )
+
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=15000)
+        logger.info("page.load_state stage=%s state=domcontentloaded ok", stage)
+    except Exception as exc:
+        logger.warning("page.load_state stage=%s error=%s", stage, exc)
+
+    _log_page_state(f"{stage}.connected", page)
+    try:
+        title = page.title()
+    except Exception:
+        title = ""
+    try:
+        page_url = page.url
+    except Exception:
+        page_url = ""
+    logger.info("browser.title stage=%s title=%r url=%s", stage, title, page_url)
+
+    try:
+        page.bring_to_front()
+        logger.info("page.bring_to_front stage=%s ok", stage)
+    except Exception as exc:
+        logger.warning("page.bring_to_front stage=%s failed error=%s", stage, exc)
+
+    info = wait_for_window(
+        lambda candidate: is_edge_app_window(candidate, title_keyword),
+        timeout=2.0,
+    )
+    fg = None
+    try:
+        fg = get_foreground_window_info()
+    except Exception:
+        pass
+    if info is not None and (not fg or fg.get("hwnd") != info.get("hwnd")):
+        logger.warning(
+            "page.foreground_mismatch stage=%s target_hwnd=%s foreground_hwnd=%s foreground_title=%r foreground_exe=%s; activating",
+            stage,
+            info.get("hwnd_hex"),
+            (fg or {}).get("hwnd_hex"),
+            (fg or {}).get("title"),
+            (fg or {}).get("exe"),
+        )
+        _activate_or_fallback(
+            f"{stage}_post_connect",
+            info,
+            taskbar_icon=taskbar_icon,
+            fallback_timeout=5.0,
+        )
+    else:
+        _log_foreground(f"{stage}.after_page_select")
+
+    _capture_screen(
+        stage,
+        "after_page_select",
+        {"url": page_url, "title": title, "pages": pages_info},
+    )
+    return page, title
 
 
 def _sign_in(page):
@@ -538,10 +656,10 @@ def sportsnet_automation():
 
     try:
         found = _launch_edge_window(
-            app_id="lmededjlgacbieknclhjdlppjnkjaokh",
-            app_url="https://watch.sportsnet.ca/?shell=1",
+            app_id=SPORTSNET_APP_ID,
+            app_url=SPORTSNET_APP_URL,
             window_title_keyword="sportsnet",
-            taskbar_icon='app/icons/sportsnet_icon.png')
+            taskbar_icon=SPORTSNET_ICON)
     except Exception as e:
         logger.exception("endpoint.sportsnet.launch_failed error=%s", e)
         return JSONResponse(status_code=500, content={"error": f"Failed to launch Edge: {e}"})
@@ -549,18 +667,13 @@ def sportsnet_automation():
     page = None
     try:
         with sync_playwright() as p:
-            logger.info("playwright.connect stage=sportsnet")
-            browser = p.chromium.connect_over_cdp("http://localhost:9222")
-            context = browser.contexts[0] if browser.contexts else browser.new_context()
-            page = context.pages[0] if context.pages else None
-
-            if page is None:
-                logger.error("playwright.no_pages stage=sportsnet")
-                return JSONResponse(status_code=500, content={"error": "No pages found in browser context"})
-
-            _log_page_state("sportsnet.connected", page)
-            title = page.title()
-            logger.info("browser.title stage=sportsnet title=%r", title)
+            page, title = _connect_edge_page(
+                p,
+                "sportsnet",
+                SPORTSNET_APP_URL,
+                "sportsnet",
+                taskbar_icon=SPORTSNET_ICON,
+            )
             _sign_in(page)
             _log_page_state("sportsnet.after_sign_in", page)
     except Exception as e:
@@ -597,10 +710,10 @@ def rogers_automation():
 
     try:
         found = _launch_edge_window(
-            app_id="madbkaifpnflfdmifjkomecjmjcmphmk",
-            app_url="https://rogersxfinitystream.rogers.com/",
+            app_id=ROGERS_APP_ID,
+            app_url=ROGERS_APP_URL,
             window_title_keyword="rogers",
-            taskbar_icon='app/icons/rogers_icon.png')
+            taskbar_icon=ROGERS_ICON)
     except Exception as e:
         logger.exception("endpoint.rogers.launch_failed error=%s", e)
         return JSONResponse(status_code=500, content={"error": f"Failed to launch Edge: {e}"})
@@ -608,18 +721,13 @@ def rogers_automation():
     page = None
     try:
         with sync_playwright() as p:
-            logger.info("playwright.connect stage=rogers")
-            browser = p.chromium.connect_over_cdp("http://localhost:9222")
-            context = browser.contexts[0] if browser.contexts else browser.new_context()
-            page = context.pages[0] if context.pages else None
-
-            if page is None:
-                logger.error("playwright.no_pages stage=rogers")
-                return JSONResponse(status_code=500, content={"error": "No pages found in browser context"})
-
-            _log_page_state("rogers.connected", page)
-            title = page.title()
-            logger.info("browser.title stage=rogers title=%r", title)
+            page, title = _connect_edge_page(
+                p,
+                "rogers",
+                ROGERS_APP_URL,
+                "rogers",
+                taskbar_icon=ROGERS_ICON,
+            )
     except Exception as e:
         logger.exception("endpoint.rogers.playwright_failed error=%s", e)
         if page is not None:
@@ -650,10 +758,10 @@ def sportsnet_team(team: str):
 
     try:
         found = _launch_edge_window(
-            app_id="lmededjlgacbieknclhjdlppjnkjaokh",
-            app_url="https://watch.sportsnet.ca/?shell=1",
+            app_id=SPORTSNET_APP_ID,
+            app_url=SPORTSNET_APP_URL,
             window_title_keyword="sportsnet",
-            taskbar_icon='app/icons/sportsnet_icon.png')
+            taskbar_icon=SPORTSNET_ICON)
     except Exception as e:
         logger.exception("endpoint.sportsnet_team.launch_failed error=%s", e)
         return JSONResponse(status_code=500, content={"error": f"Failed to launch Edge: {e}"})
@@ -661,18 +769,13 @@ def sportsnet_team(team: str):
     page = None
     try:
         with sync_playwright() as p:
-            logger.info("playwright.connect stage=sportsnet_team")
-            browser = p.chromium.connect_over_cdp("http://localhost:9222")
-            context = browser.contexts[0] if browser.contexts else browser.new_context()
-            page = context.pages[0] if context.pages else None
-
-            if page is None:
-                logger.error("playwright.no_pages stage=sportsnet_team")
-                return JSONResponse(status_code=500, content={"error": "No pages found in browser context"})
-
-            _log_page_state("sportsnet_team.connected", page)
-            title = page.title()
-            logger.info("browser.title stage=sportsnet_team title=%r", title)
+            page, title = _connect_edge_page(
+                p,
+                "sportsnet_team",
+                SPORTSNET_APP_URL,
+                "sportsnet",
+                taskbar_icon=SPORTSNET_ICON,
+            )
             _sign_in(page)
             _log_page_state("sportsnet_team.after_sign_in", page)
 
